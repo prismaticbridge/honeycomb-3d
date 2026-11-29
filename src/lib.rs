@@ -1,10 +1,9 @@
 use crate::{
     buffer::GpuBuffer,
     constants::{FAR_DISTANCE, FOV_AREA, NEAR_DISTANCE},
-    material::ColoredObject,
     scene::Scene,
     utils::{SurfaceError, try_create_surface},
-    vertex::{InterpolatedPose, TRANSFORM_MATRIX_DESC, TextureVertex, Transform, Vertex},
+    vertex::{InterpolatedPose, TRANSFORM_MATRIX_DESC, Transform, Vertex},
 };
 use glam::{Mat4, Quat, Vec3};
 use std::{num::NonZeroU64, sync::Arc, time::Instant};
@@ -43,8 +42,7 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     is_surface_configured: Mutex<bool>, // so render() doesn't require mutable reference and can be run asynchronously
 
-    basic_render_pipeline: wgpu::RenderPipeline,
-    texture_render_pipeline: wgpu::RenderPipeline,
+    render_pipeline: wgpu::RenderPipeline,
 
     texture_bind_group_layout: wgpu::BindGroupLayout,
 
@@ -58,10 +56,8 @@ pub struct Renderer {
     uniform_bind_group: wgpu::BindGroup,
     additional_buffers: Arc<Mutex<Vec<GpuBuffer>>>,
     additional_buffer_slots: Vec<u32>,
-    additional_bg_layouts_static: Vec<wgpu::BindGroupLayout>,
-    additional_bg_layouts_texture: Vec<wgpu::BindGroupLayout>,
-    additional_bg_static: Vec<wgpu::BindGroup>,
-    additional_bg_texture: Vec<wgpu::BindGroup>,
+    additional_bg_layouts: Vec<wgpu::BindGroupLayout>,
+    additional_bg: Vec<wgpu::BindGroup>,
 
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
@@ -76,7 +72,9 @@ pub struct Renderer {
 }
 
 pub struct ShaderConfig<'a> {
+    /// Path to a custom WGSL shader using the unified vertex layout.
     pub shader_path: PathBuf,
+    /// Extra bind group layouts. They are bound starting at group 2.
     pub additional_bind_group_layouts: &'a [wgpu::BindGroupLayoutDescriptor<'a>],
 }
 
@@ -110,8 +108,7 @@ impl Renderer {
     pub async fn new<'a>(
         event_loop: &ActiveEventLoop,
         gpu_features: &wgpu::Features,
-        static_shader_config: Option<&ShaderConfig<'a>>,
-        texture_shader_config: Option<&ShaderConfig<'a>>,
+        shader_config: Option<&ShaderConfig<'a>>,
     ) -> Result<Self, Features> {
         //Window creation
         let window_attributes = Window::default_attributes();
@@ -189,38 +186,6 @@ impl Renderer {
                 }],
             });
 
-        //Basic shader initialization
-        let basic_shader = device.create_shader_module(match static_shader_config {
-            None => wgpu::include_wgsl!("../shaders/basic.wgsl"),
-            Some(config) => {
-                let shader_src = std::fs::read_to_string(&config.shader_path)
-                    .expect(&format!("Failed to read {}", config.shader_path.display()));
-                wgpu::ShaderModuleDescriptor {
-                    label: None,
-                    source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(shader_src)),
-                }
-            }
-        });
-
-        let mut layouts_static: Vec<wgpu::BindGroupLayout> =
-            Vec::from([uniform_bind_group_layout.clone()]);
-        if let Some(config) = static_shader_config {
-            layouts_static.extend(
-                config
-                    .additional_bind_group_layouts
-                    .iter()
-                    .map(|desc| device.create_bind_group_layout(desc)),
-            )
-        }
-        let bind_group_layouts: Vec<Option<&wgpu::BindGroupLayout>> =
-            layouts_static.iter().map(|layout| Some(layout)).collect();
-
-        let render_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Basic render pipeline layout"),
-                bind_group_layouts: &bind_group_layouts,
-                immediate_size: 0,
-            });
         //Shared states between render pipelines
         let primitive_state = wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -244,33 +209,6 @@ impl Renderer {
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         };
-        let basic_render_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("basic pipeline"),
-                layout: Some(&render_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &basic_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[Some(Vertex::desc())],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &basic_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: config.format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: primitive_state,
-                depth_stencil: Some(depth_stencil.clone()),
-                multisample: multisample_state,
-                multiview_mask: None,
-                cache: None,
-            });
-
         let texture_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("texture bind group layout"),
@@ -294,8 +232,8 @@ impl Renderer {
                     },
                 ],
             });
-        let texture_shader = device.create_shader_module(match texture_shader_config {
-            None => wgpu::include_wgsl!("../shaders/texture.wgsl"),
+        let shader = device.create_shader_module(match shader_config {
+            None => wgpu::include_wgsl!("../shaders/mesh.wgsl"),
             Some(config) => {
                 let shader_src = std::fs::read_to_string(&config.shader_path)
                     .expect(&format!("Failed to read {}", config.shader_path.display()));
@@ -305,25 +243,22 @@ impl Renderer {
                 }
             }
         });
-        let mut layouts_texture: Vec<wgpu::BindGroupLayout> = Vec::from([
-            uniform_bind_group_layout.clone(),
-            texture_bind_group_layout.clone(),
-        ]);
-        if let Some(config) = texture_shader_config {
-            layouts_texture.extend(
-                config
-                    .additional_bind_group_layouts
-                    .iter()
-                    .map(|desc| device.create_bind_group_layout(desc)),
-            )
-        }
+        // User-provided bind group layouts are bound starting at group 2.
+        let additional_bg_layouts: Vec<wgpu::BindGroupLayout> = match shader_config {
+            Some(config) => config
+                .additional_bind_group_layouts
+                .iter()
+                .map(|desc| device.create_bind_group_layout(desc))
+                .collect(),
+            None => Vec::new(),
+        };
 
         let view_pose_transform = Transform::new(); //scale is always (1, 1, 1)
         let view_pose = InterpolatedPose::new(view_pose_transform);
         let view_matrix = view_pose.interpolate(0); //returns identity
 
         let aspect_ratio = window_width as f32 / window_height as f32;
-        let vfov = (FOV_AREA / aspect_ratio).sqrt();
+        let vfov = (FOV_AREA / aspect_ratio).sqrt().to_radians();
         let projection_matrix = glam::camera::rh::proj::directx::perspective(
             vfov,
             aspect_ratio,
@@ -368,42 +303,44 @@ impl Renderer {
         //     ..Default::default()
         // });
 
-        let bind_group_layouts: Vec<Option<&wgpu::BindGroupLayout>> =
-            layouts_texture.iter().map(|layout| Some(layout)).collect();
+        let mut bind_group_layouts: Vec<Option<&wgpu::BindGroupLayout>> = vec![
+            Some(&uniform_bind_group_layout),
+            Some(&texture_bind_group_layout),
+        ];
+        bind_group_layouts.extend(additional_bg_layouts.iter().map(Some));
 
-        let texture_render_pipeline_layout =
+        let render_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("texture pipeline"),
+                label: Some("render pipeline layout"),
                 bind_group_layouts: &bind_group_layouts,
                 immediate_size: 0,
             });
 
-        let texture_render_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("texture pipeline"),
-                layout: Some(&texture_render_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &texture_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[Some(TextureVertex::desc()), Some(TRANSFORM_MATRIX_DESC)],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &texture_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: config.format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: primitive_state,
-                depth_stencil: Some(depth_stencil.clone()),
-                multisample: multisample_state,
-                multiview_mask: None,
-                cache: None,
-            });
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("render pipeline"),
+            layout: Some(&render_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(Vertex::desc()), Some(TRANSFORM_MATRIX_DESC)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: primitive_state,
+            depth_stencil: Some(depth_stencil),
+            multisample: multisample_state,
+            multiview_mask: None,
+            cache: None,
+        });
 
         let gpu = Arc::new(GpuContext { device, queue });
 
@@ -432,9 +369,8 @@ impl Renderer {
             config,
             is_surface_configured: Mutex::new(false),
             window,
-            basic_render_pipeline,
+            render_pipeline,
             texture_bind_group_layout,
-            texture_render_pipeline,
             view_matrix,
             view_pose,
             projection_matrix,
@@ -442,10 +378,8 @@ impl Renderer {
             uniform_bind_group,
             additional_buffers: Arc::new(Mutex::new(Vec::new())),
             additional_buffer_slots: Vec::new(),
-            additional_bg_layouts_static: layouts_static,
-            additional_bg_layouts_texture: layouts_texture,
-            additional_bg_static: Vec::new(),
-            additional_bg_texture: Vec::new(),
+            additional_bg_layouts,
+            additional_bg: Vec::new(),
             depth_texture,
             depth_view,
             scenes: Vec::new(),
@@ -467,27 +401,15 @@ impl Renderer {
         return Arc::clone(&self.additional_buffers);
     }
 
-    pub fn add_static_bind_group(&mut self, entries: &[wgpu::BindGroupEntry], layout_index: usize) {
+    /// Binds a user-provided bind group. `layout_index` indexes the
+    /// `additional_bind_group_layouts` passed to `ShaderConfig`.
+    pub fn add_bind_group(&mut self, entries: &[wgpu::BindGroupEntry], layout_index: usize) {
         let desc = wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.additional_bg_layouts_static[layout_index],
+            layout: &self.additional_bg_layouts[layout_index],
             entries,
         };
-        self.additional_bg_static
-            .push(self.gpu.device.create_bind_group(&desc));
-    }
-
-    pub fn add_texture_bind_group(
-        &mut self,
-        entries: &[wgpu::BindGroupEntry],
-        layout_index: usize,
-    ) {
-        let desc = wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.additional_bg_layouts_texture[layout_index],
-            entries,
-        };
-        self.additional_bg_texture
+        self.additional_bg
             .push(self.gpu.device.create_bind_group(&desc));
     }
 
@@ -501,14 +423,9 @@ impl Renderer {
         self.active_scene = Some(scene);
     }
 
-    pub fn add_static_object(
-        &mut self,
-        scene: usize,
-        vertices: &[Vertex],
-        indices: &[u32],
-    ) -> ColoredObject {
-        let scene_obj = &mut self.scenes[scene];
-        scene_obj.add_static_object(vertices, indices)
+    /// Creates a material that renders per-vertex colors without a texture.
+    pub fn add_solid_material(&mut self, scene: usize) -> usize {
+        self.scenes[scene].add_solid_material(&self.texture_bind_group_layout)
     }
 
     //use weird generic to allow passing by string or by std::path::Path
@@ -525,7 +442,7 @@ impl Renderer {
         &mut self,
         scene: usize,
         material: usize,
-        vertices: &[TextureVertex],
+        vertices: &[Vertex],
         indices: &[u32],
     ) -> usize {
         self.scenes[scene].materials[material].create_mesh(vertices, indices)
@@ -680,16 +597,10 @@ impl Renderer {
                     );
                 }
             }
-            render_pass.set_pipeline(&self.basic_render_pipeline);
+            render_pass.set_pipeline(&self.render_pipeline);
             render_pass.set_bind_group(0, &self.uniform_bind_group, &[]); // need to be set once per render pass
-            for i in 0..self.additional_bg_static.len() {
-                render_pass.set_bind_group(i as u32 + 1, Some(&self.additional_bg_static[i]), &[]);
-            }
-            scene.render_static(&mut render_pass);
-
-            render_pass.set_pipeline(&self.texture_render_pipeline);
-            for i in 0..self.additional_bg_texture.len() {
-                render_pass.set_bind_group(i as u32 + 1, Some(&self.additional_bg_texture[i]), &[]);
+            for i in 0..self.additional_bg.len() {
+                render_pass.set_bind_group(i as u32 + 2, Some(&self.additional_bg[i]), &[]);
             }
             scene.render_materials(&mut render_pass);
         }
@@ -726,7 +637,7 @@ impl Renderer {
         // transform it to camera frame by applying the inverse orientation of the camera
         let rotate_world_to_camera = orientation.inverse();
         let camera_position_local = rotate_world_to_camera * position;
-        // invert it to get transformation from global frame to camera frame
+        // invert it to get transformation from global frame to camera framevertex_buffer
         let position_transform_camera_frame = -camera_position_local;
         // inverse orientation transform is already correct for rotating world coordinates to camera frame:
         self.view_pose.update_target(
@@ -746,7 +657,7 @@ impl Renderer {
 
     pub fn move_object(&mut self, material: usize, mesh: usize, object: usize, position: Vec3) {
         let material = &mut self.scenes[self.active_scene.unwrap()].materials[material];
-        material.move_object_absolute(mesh, object, position);
+        material.move_object_world(mesh, object, position);
     }
 
     pub fn get_window_dimensions(&self) -> (u32, u32) {

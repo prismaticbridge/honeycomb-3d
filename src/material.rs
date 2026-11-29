@@ -1,9 +1,9 @@
-use crate::vertex::{InterpolatedPose, Transform};
+use crate::vertex::{InterpolatedPose, Transform, Vertex};
 use glam::{Mat4, Vec3};
 use image;
 use std::sync::Arc;
 
-use crate::{GpuContext, buffer::GpuBuffer, vertex::TextureVertex};
+use crate::{GpuContext, buffer::GpuBuffer};
 
 pub struct Mesh {
     pub vertex_offset: u32,
@@ -14,12 +14,6 @@ pub struct Mesh {
     pub interpolated_transforms: Vec<Mat4>, //basically a temporary buffer
     pub direct_transform_buffer: GpuBuffer,
     pub interpolated_transform_buffer: GpuBuffer,
-}
-
-pub struct ColoredObject {
-    pub object_index: u32,
-    pub start_index: u32,
-    pub num_indices: u32,
 }
 
 pub struct Material {
@@ -43,13 +37,51 @@ impl Material {
     ) -> Result<Material, image::ImageError> {
         let rgb_image = image::ImageReader::open(image_path)?.decode()?.to_rgba8();
         let dimensions = rgb_image.dimensions();
+        Ok(Self::from_rgba(
+            gpu,
+            bind_group_layout,
+            diffuse_sampler,
+            image_path,
+            rgb_image.as_raw(),
+            dimensions.0,
+            dimensions.1,
+        ))
+    }
+
+    /// A material without a texture. The shader still samples a 1x1 white
+    /// texture, so the final color comes from the per-vertex color.
+    pub(crate) fn solid(
+        gpu: &Arc<GpuContext>,
+        bind_group_layout: &wgpu::BindGroupLayout,
+        diffuse_sampler: &wgpu::Sampler,
+    ) -> Material {
+        Self::from_rgba(
+            gpu,
+            bind_group_layout,
+            diffuse_sampler,
+            "solid material",
+            &[255, 255, 255, 255],
+            1,
+            1,
+        )
+    }
+
+    fn from_rgba(
+        gpu: &Arc<GpuContext>,
+        bind_group_layout: &wgpu::BindGroupLayout,
+        diffuse_sampler: &wgpu::Sampler,
+        label: &str,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Material {
         let texture_size = wgpu::Extent3d {
-            width: dimensions.0,
-            height: dimensions.1,
+            width,
+            height,
             depth_or_array_layers: 1,
         };
         let diffuse_texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(image_path),
+            label: Some(label),
             size: texture_size,
             mip_level_count: 1,
             sample_count: 1,
@@ -65,11 +97,11 @@ impl Material {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &rgb_image,
+            data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4 * dimensions.0),
-                rows_per_image: Some(4 * dimensions.1),
+                bytes_per_row: Some(4 * width),
+                rows_per_image: Some(4 * height),
             },
             texture_size,
         );
@@ -92,7 +124,7 @@ impl Material {
             ],
         });
 
-        Ok(Self {
+        Self {
             gpu: gpu.clone(),
             bind_group: diffuse_bind_group,
             _texture: diffuse_texture,
@@ -101,13 +133,13 @@ impl Material {
             meshes: Vec::new(),
             vertex_buffer: GpuBuffer::new(gpu.clone(), wgpu::BufferUsages::VERTEX),
             index_buffer: GpuBuffer::new(gpu.clone(), wgpu::BufferUsages::INDEX),
-        })
+        }
     }
 
-    pub fn create_mesh(&mut self, mesh: &[TextureVertex], indices: &[u32]) -> usize {
+    pub fn create_mesh(&mut self, mesh: &[Vertex], indices: &[u32]) -> usize {
         let new_mesh = Mesh {
-            vertex_offset: self.index_buffer.bytes_used as u32 / size_of::<TextureVertex>() as u32,
-            index_offset: self.vertex_buffer.bytes_used as u32 / size_of::<u32>() as u32,
+            vertex_offset: self.vertex_buffer.bytes_used as u32 / size_of::<Vertex>() as u32,
+            index_offset: self.index_buffer.bytes_used as u32 / size_of::<u32>() as u32,
             num_indices: indices.len() as u32,
             transformations: Vec::new(),
             interpolated_poses: Vec::new(),
@@ -118,8 +150,8 @@ impl Material {
                 wgpu::BufferUsages::VERTEX,
             ),
         };
-        self.vertex_buffer.append(bytemuck::cast_slice(mesh));
-        self.index_buffer.append(bytemuck::cast_slice(indices));
+        self.vertex_buffer.append(mesh);
+        self.index_buffer.append(indices);
         self.meshes.push(new_mesh);
         self.meshes.len() - 1
     }
@@ -129,7 +161,7 @@ impl Material {
         let size = mesh.transformations.len();
         mesh.transformations.push(transform);
         mesh.direct_transform_buffer
-            .append(bytemuck::cast_slice(&mesh.transformations[size..size + 1]));
+            .append(&mesh.transformations[size..size + 1]);
     }
 
     pub fn add_interpolated_instance(&mut self, transform: &Transform, mesh: usize) {
@@ -139,12 +171,10 @@ impl Material {
         mesh.interpolated_transforms.push(Mat4::IDENTITY);
         let len = mesh.interpolated_transforms.len();
         mesh.interpolated_transform_buffer
-            .append(bytemuck::cast_slice(
-                &mesh.interpolated_transforms[len - 1..len],
-            ));
+            .append(&mesh.interpolated_transforms[len - 1..len]);
     }
 
-    pub fn move_object_absolute(&mut self, mesh: usize, object: usize, position: Vec3) {
+    pub fn move_object_world(&mut self, mesh: usize, object: usize, position: Vec3) {
         let mesh = &mut self.meshes[mesh];
         let translation_matrix = Mat4::from_translation(position);
         mesh.transformations[object] = translation_matrix * mesh.transformations[object];
@@ -154,17 +184,17 @@ impl Material {
         );
     }
 
-    //Note there is no move function for interpolated objects
-    //It would literally do nothing but wrap the function in InterpolatedPose
-
     pub fn update_interpolations(&mut self, frame_timestamp: u64) {
         for mesh in &mut self.meshes {
             for i in 0..mesh.interpolated_poses.len() {
                 let transform = mesh.interpolated_poses[i].interpolate(frame_timestamp);
                 mesh.interpolated_transforms[i] = transform;
             }
-            mesh.interpolated_transform_buffer
-                .update_aligned(0, bytemuck::cast_slice(&mesh.interpolated_transforms));
+            // only write if something got updated
+            if !mesh.interpolated_transforms.is_empty() {
+                mesh.interpolated_transform_buffer
+                    .update_aligned(0, bytemuck::cast_slice(&mesh.interpolated_transforms));
+            }
         }
     }
 

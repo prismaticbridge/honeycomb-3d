@@ -2,13 +2,13 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 use wgpu::{VertexAttribute, vertex_attr_array};
 
-// This is confusing. Even though in the shader it only uses slot 2,
-// it actually uses 4 consecutive slots to pass the indiviual columns of the matrix
+// Each column of the model matrix is a separate instance attribute,
+// so the matrix occupies four consecutive vertex locations
 const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
-    3 => Float32x4,
     4 => Float32x4,
     5 => Float32x4,
     6 => Float32x4,
+    7 => Float32x4,
 ];
 pub const TRANSFORM_MATRIX_DESC: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
     array_stride: std::mem::size_of::<glam::Mat4>() as u64,
@@ -33,7 +33,7 @@ impl InterpolatedPose {
         }
     }
     pub fn update_target(&mut self, transform: &Transform, current_time: u64, duration: u64) {
-        self.current = self.target.clone();
+        // self.current = self.target.clone();
         self.target = transform.clone();
         self.start_time = current_time;
         self.duration = duration;
@@ -74,6 +74,7 @@ impl InterpolatedPose {
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
+    pub uv: [f32; 2],
     pub color: [f32; 4],
 }
 
@@ -81,40 +82,20 @@ impl Vertex {
     pub fn from_vector(position: &Vec3, color: [f32; 4], normal: &Vec3) -> Self {
         Self {
             position: position.to_array(),
-            color,
             normal: normal.to_array(),
+            uv: [0.0, 0.0],
+            color,
         }
     }
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
-        pub const ATTRIBUTES: [VertexAttribute; 3] = vertex_attr_array![
+        pub const ATTRIBUTES: [VertexAttribute; 4] = vertex_attr_array![
             0 => Float32x3,
             1 => Float32x3,
-            2 => Float32x4,
+            2 => Float32x2,
+            3 => Float32x4,
         ];
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &ATTRIBUTES,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct TextureVertex {
-    pub position: [f32; 3],
-    pub tex_coords: [f32; 2],
-    pub normal: [f32; 3],
-}
-impl TextureVertex {
-    pub fn desc() -> wgpu::VertexBufferLayout<'static> {
-        pub const ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
-                0 => Float32x3,
-                1 => Float32x2,
-                2 => Float32x3,
-        ];
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<TextureVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &ATTRIBUTES,
         }
