@@ -18,6 +18,7 @@ pub mod buffer;
 pub mod constants;
 mod material;
 mod scene;
+mod skybox;
 pub mod utils;
 pub mod vertex;
 
@@ -43,6 +44,8 @@ pub struct Renderer {
     is_surface_configured: Mutex<bool>, // so render() doesn't require mutable reference and can be run asynchronously
 
     render_pipeline: wgpu::RenderPipeline,
+    skybox_pipeline: wgpu::RenderPipeline,
+    skybox: Option<skybox::Skybox>,
 
     texture_bind_group_layout: wgpu::BindGroupLayout,
 
@@ -232,6 +235,58 @@ impl Renderer {
                     },
                 ],
             });
+
+        let skybox_shader =
+            device.create_shader_module(wgpu::include_wgsl!("../shaders/skybox.wgsl"));
+        let skybox_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("skybox pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&uniform_bind_group_layout),
+                    Some(&texture_bind_group_layout),
+                ],
+                immediate_size: 0,
+            });
+        let skybox_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("skybox pipeline"),
+            layout: Some(&skybox_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &skybox_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &skybox_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: None,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: multisample_state.clone(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let shader = device.create_shader_module(match shader_config {
             None => wgpu::include_wgsl!("../shaders/mesh.wgsl"),
             Some(config) => {
@@ -266,11 +321,11 @@ impl Renderer {
             FAR_DISTANCE,
         );
 
-        let view_proj_matrix = view_matrix * projection_matrix;
+        let view_proj_matrix = projection_matrix * view_matrix;
 
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("uniform buffer init descriptor"),
-            contents: bytemuck::cast_slice(&[view_proj_matrix]),
+            contents: bytemuck::cast_slice(&[view_proj_matrix, view_proj_matrix.inverse()]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -282,7 +337,7 @@ impl Renderer {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &uniform_buffer,
                     offset: 0,
-                    size: NonZeroU64::new(size_of::<Mat4>() as u64),
+                    size: NonZeroU64::new((2 * size_of::<Mat4>()) as u64),
                 }),
             }],
         });
@@ -370,6 +425,8 @@ impl Renderer {
             is_surface_configured: Mutex::new(false),
             window,
             render_pipeline,
+            skybox_pipeline,
+            skybox: None,
             texture_bind_group_layout,
             view_matrix,
             view_pose,
@@ -436,6 +493,18 @@ impl Renderer {
     ) -> usize {
         let path = self.asset_root.join(texture_image_path);
         self.scenes[scene].add_material(&path.to_string_lossy(), &self.texture_bind_group_layout)
+    }
+
+    /// Loads an equirectangular panorama and renders it behind the scene.
+    /// Relative paths are resolved under the renderer's `resources` directory.
+    pub fn set_skybox<T: AsRef<std::path::Path>>(
+        &mut self,
+        image_path: T,
+    ) -> Result<(), image::ImageError> {
+        let path = self.asset_root.join(image_path);
+        let skybox = skybox::Skybox::load(&self.gpu, &self.texture_bind_group_layout, &path)?;
+        self.skybox = Some(skybox);
+        Ok(())
     }
 
     pub fn add_scene_object(
@@ -512,7 +581,7 @@ impl Renderer {
         self.gpu.queue.write_buffer(
             &self.uniform_buffer,
             0,
-            bytemuck::cast_slice(&[view_proj_matrix]),
+            bytemuck::cast_slice(&[view_proj_matrix, view_proj_matrix.inverse()]),
         );
     }
 
@@ -596,6 +665,11 @@ impl Renderer {
                         buffers[i].buffer.slice(..),
                     );
                 }
+            }
+            if let Some(skybox) = &self.skybox {
+                render_pass.set_pipeline(&self.skybox_pipeline);
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                skybox.render(&mut render_pass);
             }
             render_pass.set_pipeline(&self.render_pipeline);
             render_pass.set_bind_group(0, &self.uniform_bind_group, &[]); // need to be set once per render pass
