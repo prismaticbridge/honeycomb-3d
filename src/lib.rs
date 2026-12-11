@@ -24,7 +24,7 @@ pub mod vertex;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// Must match the `Camera` struct in the skybox shader.
+// Needed to unproject points for the skybox
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct CameraUniform {
@@ -34,9 +34,7 @@ struct CameraUniform {
 }
 
 /// Camera-space direction for an NDC coordinate is:
-/// `(ndc.x * ray_scale.x, ndc.y * ray_scale.y, ray_scale.z)`.
-/// Deriving this from the near plane keeps the values small, unlike
-/// unprojecting near/far world positions.
+/// (ndc.x * ray_scale.x, ndc.y * ray_scale.y, ray_scale.z)
 fn skybox_ray_scale(projection_matrix: &Mat4) -> [f32; 4] {
     let inverse_projection = projection_matrix.inverse();
     let unproject = |x: f32, y: f32| {
@@ -48,12 +46,7 @@ fn skybox_ray_scale(projection_matrix: &Mat4) -> [f32; 4] {
     let right = unproject(1.0, 0.0);
     let up = unproject(0.0, 1.0);
 
-    [
-        right.x - center.x,
-        up.y - center.y,
-        center.z,
-        0.0,
-    ]
+    [right.x - center.x, up.y - center.y, center.z, 0.0]
 }
 
 pub fn create_event_loop() -> EventLoop<()> {
