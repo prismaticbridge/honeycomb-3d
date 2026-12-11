@@ -5,7 +5,7 @@ use crate::{
     utils::{SurfaceError, try_create_surface},
     vertex::{InterpolatedPose, TRANSFORM_MATRIX_DESC, Transform, Vertex},
 };
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use std::{num::NonZeroU64, sync::Arc, time::Instant};
 use std::{path::PathBuf, sync::Mutex};
 use wgpu::{Features, util::DeviceExt};
@@ -23,6 +23,38 @@ pub mod utils;
 pub mod vertex;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Must match the `Camera` struct in the skybox shader.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CameraUniform {
+    view_proj: Mat4,
+    inv_view: Mat4,
+    ray_scale: [f32; 4],
+}
+
+/// Camera-space direction for an NDC coordinate is:
+/// `(ndc.x * ray_scale.x, ndc.y * ray_scale.y, ray_scale.z)`.
+/// Deriving this from the near plane keeps the values small, unlike
+/// unprojecting near/far world positions.
+fn skybox_ray_scale(projection_matrix: &Mat4) -> [f32; 4] {
+    let inverse_projection = projection_matrix.inverse();
+    let unproject = |x: f32, y: f32| {
+        let point = inverse_projection * Vec4::new(x, y, 0.0, 1.0);
+        point.truncate() / point.w
+    };
+
+    let center = unproject(0.0, 0.0);
+    let right = unproject(1.0, 0.0);
+    let up = unproject(0.0, 1.0);
+
+    [
+        right.x - center.x,
+        up.y - center.y,
+        center.z,
+        0.0,
+    ]
+}
 
 pub fn create_event_loop() -> EventLoop<()> {
     EventLoop::new().unwrap()
@@ -322,10 +354,15 @@ impl Renderer {
         );
 
         let view_proj_matrix = projection_matrix * view_matrix;
+        let camera_uniform = CameraUniform {
+            view_proj: view_proj_matrix,
+            inv_view: view_matrix.inverse(),
+            ray_scale: skybox_ray_scale(&projection_matrix),
+        };
 
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("uniform buffer init descriptor"),
-            contents: bytemuck::cast_slice(&[view_proj_matrix, view_proj_matrix.inverse()]),
+            contents: bytemuck::cast_slice(&[camera_uniform]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -337,7 +374,7 @@ impl Renderer {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &uniform_buffer,
                     offset: 0,
-                    size: NonZeroU64::new((2 * size_of::<Mat4>()) as u64),
+                    size: NonZeroU64::new(size_of::<CameraUniform>() as u64),
                 }),
             }],
         });
@@ -578,10 +615,15 @@ impl Renderer {
 
         self.view_matrix = self.view_pose.interpolate(self.frame_timestamp_us);
         let view_proj_matrix = self.projection_matrix * self.view_matrix;
+        let camera_uniform = CameraUniform {
+            view_proj: view_proj_matrix,
+            inv_view: self.view_matrix.inverse(),
+            ray_scale: skybox_ray_scale(&self.projection_matrix),
+        };
         self.gpu.queue.write_buffer(
             &self.uniform_buffer,
             0,
-            bytemuck::cast_slice(&[view_proj_matrix, view_proj_matrix.inverse()]),
+            bytemuck::cast_slice(&[camera_uniform]),
         );
     }
 

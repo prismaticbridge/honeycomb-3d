@@ -55,8 +55,9 @@ impl InterpolatedPose {
             &Transform {
                 position: self.target.position * interpolate_point
                     + self.current.position * (1.0 - interpolate_point),
-                rotation: self.target.rotation * interpolate_point
-                    + self.current.rotation * (1.0 - interpolate_point),
+                rotation: (self.target.rotation * interpolate_point
+                    + self.current.rotation * (1.0 - interpolate_point))
+                    .normalize(),
                 scale: self.target.scale * interpolate_point
                     + self.current.scale * (1.0 - interpolate_point),
             }
