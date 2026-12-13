@@ -8,7 +8,7 @@ use crate::{
 use glam::{Mat4, Quat, Vec3, Vec4};
 use std::{num::NonZeroU64, sync::Arc, time::Instant};
 use std::{path::PathBuf, sync::Mutex};
-use wgpu::{Features, util::DeviceExt};
+use wgpu::{Features, util::DeviceExt, wgt::QueueDescriptor};
 use winit::{
     event_loop::{ActiveEventLoop, EventLoop},
     window::Window,
@@ -126,6 +126,7 @@ fn create_depth_texture(
         format: DEPTH_FORMAT,
         view_formats: &[DEPTH_FORMAT],
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
     };
     let depth_texture = device.create_texture(&depth_desc);
     let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -175,6 +176,7 @@ impl Renderer {
                 required_limits: wgpu::Limits::default(),
                 memory_hints: Default::default(),
                 trace: wgpu::Trace::Off,
+                default_queue: QueueDescriptor::default(),
             })
             .await
             .unwrap();
@@ -183,7 +185,7 @@ impl Renderer {
         let surface_format = surface_caps
             .formats
             .iter()
-            .find(|f| f.is_srgb())
+            .find(|f| f.has_srgb_suffix())
             .copied()
             .unwrap_or(surface_caps.formats[0]);
 
