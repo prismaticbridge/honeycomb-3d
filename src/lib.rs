@@ -549,6 +549,28 @@ impl Renderer {
         self.scenes[scene].materials[material].create_mesh(vertices, indices)
     }
 
+    /// Adds a mesh backed by existing GPU buffers
+    /// Vertex buffer must use Vertex layout and index buffer must be u32
+    /// Renderer keeps handles to the buffers, so caller can drop them
+    pub fn add_scene_object_from_buffers(
+        &mut self,
+        scene: usize,
+        material: usize,
+        vertex_buffer: wgpu::Buffer,
+        index_buffer: wgpu::Buffer,
+        index_offset: u32,
+        num_indices: u32,
+        base_vertex: u32,
+    ) -> usize {
+        self.scenes[scene].materials[material].create_mesh_from_buffers(
+            vertex_buffer,
+            index_buffer,
+            index_offset,
+            num_indices,
+            base_vertex,
+        )
+    }
+
     pub fn add_object_instance(
         &mut self,
         scene: usize,

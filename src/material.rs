@@ -14,6 +14,34 @@ pub struct Mesh {
     pub interpolated_transforms: Vec<Mat4>, //basically a temporary buffer
     pub direct_transform_buffer: GpuBuffer,
     pub interpolated_transform_buffer: GpuBuffer,
+    external_buffers: Option<ExternalMeshBuffers>,
+}
+
+struct ExternalMeshBuffers {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+}
+
+impl Mesh {
+    fn new(
+        gpu: &Arc<GpuContext>,
+        vertex_offset: u32,
+        index_offset: u32,
+        num_indices: u32,
+        external_buffers: Option<ExternalMeshBuffers>,
+    ) -> Self {
+        Self {
+            vertex_offset,
+            index_offset,
+            num_indices,
+            transformations: Vec::new(),
+            interpolated_poses: Vec::new(),
+            interpolated_transforms: Vec::new(),
+            direct_transform_buffer: GpuBuffer::new(gpu.clone(), wgpu::BufferUsages::VERTEX),
+            interpolated_transform_buffer: GpuBuffer::new(gpu.clone(), wgpu::BufferUsages::VERTEX),
+            external_buffers,
+        }
+    }
 }
 
 pub struct Material {
@@ -48,8 +76,7 @@ impl Material {
         ))
     }
 
-    /// A material without a texture. The shader still samples a 1x1 white
-    /// texture, so the final color comes from the per-vertex color.
+    /// Solid color with no texture, implemented as 1x1 white texture multipled by vertex colors
     pub(crate) fn solid(
         gpu: &Arc<GpuContext>,
         bind_group_layout: &wgpu::BindGroupLayout,
@@ -138,21 +165,53 @@ impl Material {
     }
 
     pub fn create_mesh(&mut self, mesh: &[Vertex], indices: &[u32]) -> usize {
-        let new_mesh = Mesh {
-            vertex_offset: self.vertex_buffer.bytes_used as u32 / size_of::<Vertex>() as u32,
-            index_offset: self.index_buffer.bytes_used as u32 / size_of::<u32>() as u32,
-            num_indices: indices.len() as u32,
-            transformations: Vec::new(),
-            interpolated_poses: Vec::new(),
-            interpolated_transforms: Vec::new(),
-            direct_transform_buffer: GpuBuffer::new(self.gpu.clone(), wgpu::BufferUsages::VERTEX),
-            interpolated_transform_buffer: GpuBuffer::new(
-                self.gpu.clone(),
-                wgpu::BufferUsages::VERTEX,
-            ),
-        };
+        let new_mesh = Mesh::new(
+            &self.gpu,
+            self.vertex_buffer.bytes_used as u32 / size_of::<Vertex>() as u32,
+            self.index_buffer.bytes_used as u32 / size_of::<u32>() as u32,
+            indices.len() as u32,
+            None,
+        );
         self.vertex_buffer.append(mesh);
         self.index_buffer.append(indices);
+        self.meshes.push(new_mesh);
+        self.meshes.len() - 1
+    }
+
+    /// Creates a mesh from caller-provided vertex and index buffers instead of
+    /// copying vertex/index data into the material's internal buffers.
+    ///
+    /// The buffers use `Vertex` layout and `u32` indices. The mesh
+    /// covers indices `index_offset..index_offset + num_indices` and passes
+    /// `base_vertex` as the draw call's base vertex, so one buffer pair can hold
+    /// multiple meshes.
+    pub fn create_mesh_from_buffers(
+        &mut self,
+        vertex_buffer: wgpu::Buffer,
+        index_buffer: wgpu::Buffer,
+        index_offset: u32,
+        num_indices: u32,
+        base_vertex: u32,
+    ) -> usize {
+        debug_assert!(
+            vertex_buffer.usage().contains(wgpu::BufferUsages::VERTEX),
+            "external vertex buffer must have VERTEX usage"
+        );
+        debug_assert!(
+            index_buffer.usage().contains(wgpu::BufferUsages::INDEX),
+            "external index buffer must have INDEX usage"
+        );
+
+        let new_mesh = Mesh::new(
+            &self.gpu,
+            base_vertex,
+            index_offset,
+            num_indices,
+            Some(ExternalMeshBuffers {
+                vertex: vertex_buffer,
+                index: index_buffer,
+            }),
+        );
         self.meshes.push(new_mesh);
         self.meshes.len() - 1
     }
@@ -201,12 +260,23 @@ impl Material {
 
     pub fn render(&self, render_pass: &mut wgpu::RenderPass) {
         render_pass.set_bind_group(1, Some(&self.bind_group), &[]);
-        render_pass.set_vertex_buffer(0, self.vertex_buffer.buffer.slice(..));
-        render_pass.set_index_buffer(
-            self.index_buffer.buffer.slice(..),
-            wgpu::IndexFormat::Uint32,
-        );
+
+        let mut last_bound_vb: Option<&wgpu::Buffer> = None;
+        let mut last_bound_ib: Option<&wgpu::Buffer> = None;
         for mesh in &self.meshes {
+            let (vb, ib) = match &mesh.external_buffers {
+                Some(buffers) => (&buffers.vertex, &buffers.index),
+                None => (&self.vertex_buffer.buffer, &self.index_buffer.buffer),
+            };
+
+            if last_bound_vb != Some(vb) {
+                render_pass.set_vertex_buffer(0, vb.slice(..));
+                last_bound_vb = Some(vb);
+            }
+            if last_bound_ib != Some(ib) {
+                render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                last_bound_ib = Some(ib);
+            }
             render_pass.set_vertex_buffer(1, mesh.direct_transform_buffer.buffer.slice(..));
             render_pass.draw_indexed(
                 mesh.index_offset..(mesh.index_offset + mesh.num_indices),
